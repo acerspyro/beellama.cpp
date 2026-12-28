@@ -1180,8 +1180,10 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
 #if defined(GGML_USE_HIP)
     const char * tiled_env = getenv("GGML_KVARN_HIP_TILED");
     const int tiled_gqa = (int) (q->ne[2] / plan.n_kv_heads);
+    const bool tiled_gqa_supported = tiled_gqa == 1 || tiled_gqa == 2 || tiled_gqa == 4 ||
+        tiled_gqa == 8 || tiled_gqa == 16 || tiled_gqa == 32;
     tiled = D != 64 && !tail_attached && !ggml_cuda_fattn_kvarn_v_original_domain(dst) &&
-        tiled_gqa <= GGML_CUDA_FATTN_KVARN_TILED_MAX_HEADS && (tiled_env == nullptr || atoi(tiled_env) != 0);
+        tiled_gqa_supported && (tiled_env == nullptr || atoi(tiled_env) != 0);
     bool sparse = false;
     int n_index_capacity = 1;
     const int n_kv_max = ggml_get_op_params_i32(dst, 4);

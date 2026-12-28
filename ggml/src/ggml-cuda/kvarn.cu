@@ -2837,9 +2837,16 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         tokens_per_stream_hint <= n_tokens &&
         n_tokens % tokens_per_stream_hint == 0;
     const int active_streams = hint_well_formed ? n_tokens / tokens_per_stream_hint : 0;
+#if defined(GGML_USE_HIP)
+    // Keep multi-slice 256-token writes on the workspace path to preserve store segmentation parity.
+    const bool short_headwide_workspace =
+        head_slices > 1 && tokens_per_stream_hint == 2 * KVAR_N_DIM;
+#else
+    const bool short_headwide_workspace = false;
+#endif
     const bool workspace_hint =
         hint_well_formed &&
-        tokens_per_stream_hint >= 3 * KVAR_N_DIM &&
+        (tokens_per_stream_hint >= 3 * KVAR_N_DIM || short_headwide_workspace) &&
         (!swa || (n_stream == 1 && tokens_per_stream_hint <= groups_per_stream * KVAR_N_DIM));
     // The direct split is safe for the common ubatch=256 two-group case only
     // when there are at least three transient tail groups. With fewer tail

@@ -1465,6 +1465,34 @@ static std::vector<float> test_kvarn_reference_decode_f32(
     return output;
 }
 
+static void print_f16_diff_stats(
+        const char *                     label,
+        const std::vector<ggml_fp16_t> & actual,
+        const std::vector<ggml_fp16_t> & expected) {
+    require(actual.size() == expected.size(), "f16 diagnostic size mismatch");
+    size_t different = 0;
+    size_t max_index = 0;
+    double mse = 0.0;
+    double max_diff = 0.0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const double a = ggml_fp16_to_fp32(actual[i]);
+        const double e = ggml_fp16_to_fp32(expected[i]);
+        const double diff = std::abs(a - e);
+        different += actual[i] != expected[i];
+        mse += diff * diff;
+        if (diff > max_diff) {
+            max_diff = diff;
+            max_index = i;
+        }
+    }
+    const double rmse = actual.empty() ? 0.0 : std::sqrt(mse / actual.size());
+    std::printf("test-kvarn: %s differing=%zu/%zu rmse=%.9g max_abs=%.9g index=%zu actual=%.9g expected=%.9g\n",
+            label, different, actual.size(), rmse, max_diff, max_index,
+            actual.empty() ? 0.0 : double(ggml_fp16_to_fp32(actual[max_index])),
+            expected.empty() ? 0.0 : double(ggml_fp16_to_fp32(expected[max_index])));
+    std::fflush(stdout);
+}
+
 static void require_close_f16_rmse(
         const std::vector<ggml_fp16_t> & actual,
         const std::vector<ggml_fp16_t> & expected,
@@ -3314,6 +3342,24 @@ static bool backend_advertises_kvarn_head_dim(ggml_backend_t backend, uint32_t b
         (capabilities.supported_head_dims & bit) != 0;
 }
 
+static bool backend_has_only_portable_kvarn_routes(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto get_capabilities = reg ? reinterpret_cast<test_kvarn_capabilities_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_kvarn_capabilities")) : nullptr;
+    if (get_capabilities == nullptr) {
+        return false;
+    }
+    ggml_backend_kvarn_capabilities capabilities = {};
+    capabilities.struct_size = sizeof(capabilities);
+    capabilities.abi_version = GGML_BACKEND_KVARN_CAPABILITIES_ABI_VERSION;
+    constexpr uint32_t specialized_route_families = (1u << 1) | (1u << 2) | (1u << 3);
+    return get_capabilities(dev, &capabilities) &&
+        (capabilities.route_families & specialized_route_families) == 0 &&
+        (capabilities.portable_direct_body || capabilities.portable_integrated_tail_f16 ||
+         capabilities.portable_integrated_tail_bf16);
+}
+
 struct test_kvarn_store_route_stats {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -3549,8 +3595,9 @@ static void test_native_flash_attention_portable_backend(
         }
     }
 
+    const bool forced_portable = std::getenv("GGML_KVARN_TEST_FORCE_PORTABLE_CAPABILITY") != nullptr;
     if (std::strcmp(backend_label, "GPU") == 0 &&
-            std::getenv("GGML_KVARN_TEST_FORCE_PORTABLE_CAPABILITY") != nullptr) {
+            (forced_portable || backend_has_only_portable_kvarn_routes(backend))) {
         for (int n_q : { 64, 256, 1024 }) {
             if (trace) {
                 std::fprintf(stderr, "native trace: %s portable prefill nq=%d\n",
@@ -5068,8 +5115,19 @@ static void test_store_paths_gpu() {
                 gpu_backend, 4, value, 16, 2, 4096, 512, 7);
         const std::vector<ggml_fp16_t> fallback_output = test_store_segmented_output(
                 gpu_backend, 4, value, 16, 2, 4096, 256, 7);
-        require(workspace_output == fallback_output,
-                "KVarN CUDA D256 workspace ubatch store output is not segmentation-independent");
+        if (workspace_output != fallback_output) {
+            const std::vector<ggml_fp16_t> cpu_workspace_output = test_store_segmented_output(
+                    cpu_backend, 4, value, 16, 2, 4096, 512, 7);
+            const std::vector<ggml_fp16_t> cpu_fallback_output = test_store_segmented_output(
+                    cpu_backend, 4, value, 16, 2, 4096, 256, 7);
+            print_f16_diff_stats("D256 GPU workspace vs GPU fallback", workspace_output, fallback_output);
+            print_f16_diff_stats("D256 CPU workspace vs CPU fallback", cpu_workspace_output, cpu_fallback_output);
+            print_f16_diff_stats("D256 GPU workspace vs CPU workspace", workspace_output, cpu_workspace_output);
+            print_f16_diff_stats("D256 GPU fallback vs CPU fallback", fallback_output, cpu_fallback_output);
+            print_f16_diff_stats("D256 GPU workspace vs CPU fallback", workspace_output, cpu_fallback_output);
+            print_f16_diff_stats("D256 GPU fallback vs CPU workspace", fallback_output, cpu_workspace_output);
+            require(false, "KVarN GPU D256 workspace ubatch store output is not segmentation-independent");
+        }
     }
 
     for (bool value : { false, true }) {
@@ -6312,6 +6370,12 @@ int main() {
     test_flash_attn_op_param_layout();
     test_flash_attn_kvarn_domain_isolated_gpu(4096);
     test_flash_attn_kvarn_domain_isolated_gpu(16384);
+
+    if (std::getenv("GGML_KVARN_TEST_STORE_PATHS_ONLY") != nullptr) {
+        test_store_paths_gpu();
+        std::printf("test-kvarn: GPU store paths OK\n");
+        return 0;
+    }
 
     if (std::getenv("GGML_KVARN_TEST_MULTISTREAM_ONLY") != nullptr) {
         test_multistream_swa_native_attention();
