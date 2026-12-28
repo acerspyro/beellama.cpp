@@ -4481,12 +4481,12 @@ ggml_tensor * llm_graph_context::build_attn(
     const bool gather_v_tail = v_tail != nullptr;
     ggml_tensor * tail_read_idxs = inp->get_tail_read_idxs();
     llama_kv_tail_route tail_route = mctx_cur->get_tail_route(il);
-    // A backend query-width fallback still requires the generic tail oracle.
-    // Non-causal DFlash and D64 are different: only record-consuming attention
-    // is unqualified. Their materialized F16 body can retain the advertised
-    // native exact-tail merge, avoiding a full F32 QK matrix.
+    // A backend without native KVarN attention still requires the generic tail oracle.
+    // Query-width fallbacks, non-causal DFlash and D64 are different: their materialized
+    // F16 body can retain the advertised native exact-tail merge, avoiding a full F32 QK
+    // matrix.
     if (use_kvarn && tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE &&
-            !kvarn_plan.native_attention && q->ne[0] != 64 &&
+            !kvarn_native_attention && q->ne[0] != 64 &&
             (arch != LLM_ARCH_DFLASH || cparams.causal_attn)) {
         tail_route = LLAMA_KV_TAIL_ROUTE_GENERIC;
     }
@@ -4994,7 +4994,7 @@ static ggml_tensor * build_attn_iswa_impl(
     llama_kv_tail_route tail_route = mctx_cur->get_tail_route(il);
     // Keep the iSWA route decision identical to the non-iSWA path above.
     if (use_kvarn && tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE &&
-            !kvarn_plan.native_attention && q->ne[0] != 64 &&
+            !kvarn_native_attention && q->ne[0] != 64 &&
             (arch != LLM_ARCH_DFLASH || cparams.causal_attn)) {
         tail_route = LLAMA_KV_TAIL_ROUTE_GENERIC;
     }

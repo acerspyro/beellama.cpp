@@ -124,6 +124,298 @@ static __device__ __forceinline__ void ggml_cuda_fattn_kvarn_portable_stage_rota
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Decode attention without WMMA/MFMA. One block unpacks 128 KV tokens once and serves HEADS (query, head) pairs
+// that share the KV head: as K is read the threads are tokens, as V is read they are output dimensions.
+static constexpr int GGML_CUDA_FATTN_KVARN_TILED_SPLIT_TOKENS = GGML_CUDA_FATTN_KVARN_DIM;
+static constexpr int GGML_CUDA_FATTN_KVARN_TILED_MAX_SPLITS = 256;
+static constexpr int GGML_CUDA_FATTN_KVARN_TILED_MAX_HEADS = 32;
+
+template<int HEADS>
+static __device__ __forceinline__ void ggml_cuda_fattn_kvarn_tiled_reduce(
+        float (&shared)[HEADS][GGML_CUDA_FATTN_KVARN_DIM], int tid, bool maximum) {
+    __syncthreads();
+    for (int stride = GGML_CUDA_FATTN_KVARN_DIM/2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+#pragma unroll
+            for (int h = 0; h < HEADS; ++h) {
+                shared[h][tid] = maximum ? fmaxf(shared[h][tid], shared[h][tid + stride]) :
+                    shared[h][tid] + shared[h][tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<int D, int HEADS>
+static __global__ void ggml_cuda_fattn_kvarn_tiled_kernel(
+        const char * q_data,
+        const ggml_cuda_fattn_kvarn_desc * k_descs,
+        const ggml_cuda_fattn_kvarn_desc * v_descs,
+        const char * mask_data,
+        const int32_t * token_indices,
+        const int32_t * token_counts,
+        int index_capacity,
+        const float * sinks,
+        float2 * output_meta,
+        char * dst_data,
+        float scale,
+        float max_bias,
+        float logit_softcap,
+        int64_t nbq1,
+        int64_t nbq2,
+        int64_t nbq3,
+        int64_t nbm0,
+        int64_t nbm1,
+        int64_t nbm2,
+        int64_t nbm3,
+        int64_t nmask2,
+        int64_t nmask3,
+        int64_t nbd1,
+        int64_t nbd2,
+        int64_t nbd3,
+        int n_kv,
+        int n_query,
+        int n_query_heads,
+        int n_kv_heads,
+        int n_splits) {
+    constexpr int GROUP = GGML_CUDA_FATTN_KVARN_DIM;
+    constexpr int SLICES = D/GROUP;
+    const int gqa = n_query_heads/n_kv_heads;
+    const int queries = HEADS/gqa;
+    const int split = (int) blockIdx.x % n_splits;
+    const int query0 = ((int) blockIdx.x / n_splits)*queries;
+    const int kv_head = (int) blockIdx.y;
+    const int stream = (int) blockIdx.z;
+    const int tid = (int) threadIdx.x;
+    const int query_slot = stream*n_query + query0;
+    const int n_listed = token_indices != nullptr ? token_counts[query_slot] : n_kv;
+    const int32_t * query_indices = token_indices != nullptr ?
+        token_indices + (int64_t) query_slot*index_capacity : nullptr;
+
+    __shared__ float query_slice[HEADS][GROUP];
+    __shared__ float scores[HEADS][GROUP];
+    __shared__ float weights[HEADS][GROUP];
+    __shared__ float maximum[HEADS];
+    __shared__ float denominator[HEADS];
+    __shared__ float old_scale[HEADS];
+    __shared__ int first_group[2];
+    __shared__ int mixed[2][GROUP];
+    __shared__ ggml_cuda_fattn_kvarn_portable_ref v_refs[GROUP];
+
+    float accumulator[HEADS][SLICES];
+    float slope[HEADS];
+    bool used[HEADS];
+    uint32_t n_head_log2 = 1;
+    while ((n_head_log2 << 1) <= (uint32_t) n_query_heads) {
+        n_head_log2 <<= 1;
+    }
+    const float m0 = exp2f(-max_bias / float(n_head_log2));
+    const float m1 = exp2f(-(max_bias / 2.0f) / float(n_head_log2));
+#pragma unroll
+    for (int h = 0; h < HEADS; ++h) {
+        const int query = query0 + h/gqa;
+        const int query_head = kv_head*gqa + h%gqa;
+        used[h] = query < n_query;
+        slope[h] = max_bias > 0.0f ?
+            (query_head < (int) n_head_log2 ?
+                powf(m0, float(query_head + 1)) :
+                powf(m1, float(2 * (query_head - (int) n_head_log2) + 1))) : 1.0f;
+#pragma unroll
+        for (int i = 0; i < SLICES; ++i) {
+            accumulator[h][i] = 0.0f;
+        }
+    }
+    if (tid < HEADS) {
+        maximum[tid] = -FLT_MAX;
+        denominator[tid] = 0.0f;
+    }
+
+    const ggml_cuda_fattn_kvarn_desc & k_desc = k_descs[(size_t) stream*n_kv_heads + kv_head];
+    const ggml_cuda_fattn_kvarn_desc & v_desc = v_descs[(size_t) stream*n_kv_heads + kv_head];
+    const int work_limit = token_indices != nullptr ? n_listed : n_kv;
+    int begin = (int) ((int64_t) work_limit*split/n_splits);
+    int end = (int) ((int64_t) work_limit*(split + 1)/n_splits);
+    begin -= begin % GROUP;
+    if (split + 1 < n_splits) {
+        end -= end % GROUP;
+    }
+
+    for (int chunk = begin; chunk < end; chunk += GROUP) {
+        const int slot = chunk + tid;
+        const int token = token_indices != nullptr ? (slot < end ? query_indices[slot] : -1) : slot;
+        const bool present = slot < end && token >= 0 && token < n_kv;
+        ggml_cuda_fattn_kvarn_portable_ref k_ref = {};
+        ggml_cuda_fattn_kvarn_portable_ref v_ref = {};
+        if (present) {
+            k_ref = ggml_cuda_fattn_kvarn_portable_resolve(k_desc, token);
+            v_ref = ggml_cuda_fattn_kvarn_portable_resolve(v_desc, token);
+        }
+        if (token_indices != nullptr) {
+            v_refs[tid] = v_ref;
+        }
+        // "plain": all 128 rows are one completed record group in order, so its scales are read directly.
+        if (tid == 0) {
+            first_group[0] = k_ref.record_group;
+            first_group[1] = v_ref.record_group;
+        }
+        __syncthreads();
+        mixed[0][tid] = !(k_ref.valid && !k_ref.stage && k_ref.pos == tid && k_ref.record_group == first_group[0]);
+        mixed[1][tid] = !(v_ref.valid && !v_ref.stage && v_ref.pos == tid && v_ref.record_group == first_group[1]);
+        __syncthreads();
+        for (int stride = GROUP/2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                mixed[0][tid] |= mixed[0][tid + stride];
+                mixed[1][tid] |= mixed[1][tid + stride];
+            }
+            __syncthreads();
+        }
+        const bool k_plain = !mixed[0][0];
+        const bool v_plain = !mixed[1][0];
+
+        float dot[HEADS] = {};
+        for (int slice = 0; slice < SLICES; ++slice) {
+            __syncthreads();
+#pragma unroll
+            for (int h = 0; h < HEADS; ++h) {
+                const float * q = (const float *) (q_data + (used[h] ? query0 + h/gqa : 0)*nbq1 +
+                        (int64_t) (kv_head*gqa + h%gqa)*nbq2 + stream*nbq3);
+                query_slice[h][tid] = q[slice*GROUP + tid];
+            }
+            __syncthreads();
+            const uint8_t * record = nullptr;
+            const half * scale_axis = nullptr;
+            float token_scale = 0.0f;
+            if (k_plain) {
+                record = k_desc.records + ((int64_t) first_group[0]*k_desc.n_record_heads + k_desc.head_base + slice)*
+                    k_desc.record_bytes;
+                scale_axis = (const half *) (record + GROUP*GROUP*k_desc.bits/8);
+                token_scale = __half2float(scale_axis[2*GROUP + tid]);
+            }
+            for (int dim = 0; dim < GROUP; ++dim) {
+                float value = 0.0f;
+                if (k_plain) {
+                    value = (float(ggml_cuda_fattn_kvarn_unpack_record(record, dim*GROUP + tid, k_desc.bits))*
+                            __half2float(scale_axis[dim]) + __half2float(scale_axis[GROUP + dim]))*token_scale;
+                } else if (present) {
+                    value = ggml_cuda_fattn_kvarn_portable_load_resolved(k_desc, k_ref, slice, dim);
+                }
+#pragma unroll
+                for (int h = 0; h < HEADS; ++h) {
+                    dot[h] += query_slice[h][dim]*value;
+                }
+            }
+        }
+
+        __syncthreads();
+        float score[HEADS];
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h) {
+            score[h] = -FLT_MAX;
+            if (present && used[h]) {
+                float value = dot[h]*scale;
+                if (logit_softcap != 0.0f) {
+                    value = logit_softcap*tanhf(value);
+                }
+                float mask_value = 0.0f;
+                if (mask_data != nullptr) {
+                    const half * mask = (const half *) (mask_data + token*nbm0 + (query0 + h/gqa)*nbm1 +
+                            ((kv_head*gqa + h%gqa) % nmask2)*nbm2 + (stream % nmask3)*nbm3);
+                    mask_value = slope[h]*__half2float(*mask);
+                }
+                if (mask_value != -INFINITY) {
+                    score[h] = value + mask_value;
+                }
+            }
+            scores[h][tid] = score[h];
+        }
+        ggml_cuda_fattn_kvarn_tiled_reduce<HEADS>(scores, tid, true);
+        if (tid < HEADS) {
+            const float next_maximum = fmaxf(maximum[tid], scores[tid][0]);
+            old_scale[tid] = maximum[tid] == -FLT_MAX ? 0.0f : expf(maximum[tid] - next_maximum);
+            maximum[tid] = next_maximum;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h) {
+            const float weight = score[h] == -FLT_MAX ? 0.0f : expf(score[h] - maximum[h]);
+            weights[h][tid] = weight;
+            scores[h][tid] = weight;
+        }
+        ggml_cuda_fattn_kvarn_tiled_reduce<HEADS>(scores, tid, false);
+        if (tid < HEADS) {
+            denominator[tid] = denominator[tid]*old_scale[tid] + scores[tid][0];
+        }
+        __syncthreads();
+
+        for (int slice = 0; slice < SLICES; ++slice) {
+            const uint8_t * record = nullptr;
+            const half * scale_axis = nullptr;
+            float dim_scale = 0.0f;
+            if (v_plain) {
+                record = v_desc.records + ((int64_t) first_group[1]*v_desc.n_record_heads + v_desc.head_base + slice)*
+                    v_desc.record_bytes;
+                scale_axis = (const half *) (record + GROUP*GROUP*v_desc.bits/8);
+                dim_scale = __half2float(scale_axis[2*GROUP + tid]);
+            }
+            float sum[HEADS] = {};
+            for (int row = 0; row < GROUP && chunk + row < end; ++row) {
+                const int slot = chunk + row;
+                const int token = token_indices != nullptr ? query_indices[slot] : slot;
+                float value;
+                if (v_plain) {
+                    value = (float(ggml_cuda_fattn_kvarn_unpack_record(record, row*GROUP + tid, v_desc.bits))*
+                            __half2float(scale_axis[row]) + __half2float(scale_axis[GROUP + row]))*dim_scale;
+                } else {
+                    const auto ref = token_indices != nullptr ? v_refs[row] :
+                        ggml_cuda_fattn_kvarn_portable_resolve(v_desc, token);
+                    value = ggml_cuda_fattn_kvarn_portable_load_resolved(v_desc, ref, slice, tid);
+                }
+#pragma unroll
+                for (int h = 0; h < HEADS; ++h) {
+                    sum[h] += weights[h][row]*value;
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < HEADS; ++h) {
+                accumulator[h][slice] = accumulator[h][slice]*old_scale[h] + sum[h];
+            }
+        }
+        __syncthreads();
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < HEADS; ++h) {
+        if (!used[h]) {
+            continue;
+        }
+        const int query = query0 + h/gqa;
+        const int query_head = kv_head*gqa + h%gqa;
+        float previous = 1.0f;
+        float total = denominator[h];
+        float top = maximum[h];
+        if (split == 0 && sinks != nullptr) {
+            const float sink = sinks[query_head];
+            top = fmaxf(maximum[h], sink);
+            previous = maximum[h] == -FLT_MAX ? 0.0f : expf(maximum[h] - top);
+            total = total*previous + expf(sink - top);
+        }
+        const size_t row = ((size_t) stream*n_query + query)*n_query_heads + query_head;
+        if (tid == 0 && output_meta != nullptr) {
+            output_meta[row*n_splits + split] = make_float2(top, total);
+        }
+        const float normalize = n_splits > 1 ? previous : (total > 0.0f ? previous/total : 0.0f);
+        float * output = n_splits > 1 ? (float *) dst_data + (row*n_splits + split)*D :
+            (float *) (dst_data + query_head*nbd1 + query*nbd2 + stream*nbd3);
+#pragma unroll
+        for (int i = 0; i < SLICES; ++i) {
+            output[i*GROUP + tid] = accumulator[h][i]*normalize;
+        }
+    }
+}
+#endif
+
 template<int D>
 static __global__ void ggml_cuda_fattn_kvarn_portable_kernel(
         const char * q_data,
@@ -881,9 +1173,94 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
     const size_t n_desc = (size_t) plan.n_stream * plan.n_kv_heads;
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> k_desc(pool, n_desc);
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> v_desc(pool, n_desc);
-    const int n_splits = D == 64 ?
+    int n_splits = D == 64 ?
         (plan.n_kv + GGML_CUDA_FATTN_KVARN_PORTABLE_SPLIT_TOKENS - 1) /
             GGML_CUDA_FATTN_KVARN_PORTABLE_SPLIT_TOKENS : 1;
+    bool tiled = false;
+#if defined(GGML_USE_HIP)
+    const char * tiled_env = getenv("GGML_KVARN_HIP_TILED");
+    const int tiled_gqa = (int) (q->ne[2] / plan.n_kv_heads);
+    tiled = D != 64 && !tail_attached && !ggml_cuda_fattn_kvarn_v_original_domain(dst) &&
+        tiled_gqa <= GGML_CUDA_FATTN_KVARN_TILED_MAX_HEADS && (tiled_env == nullptr || atoi(tiled_env) != 0);
+    bool sparse = false;
+    int n_index_capacity = 1;
+    const int n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const char * sparse_env = getenv("GGML_KVARN_HIP_SPARSE");
+    const bool sparse_requested = sparse_env == nullptr || atoi(sparse_env) != 0;
+    const char * split_env = getenv("GGML_KVARN_HIP_TILED_SPLIT_TOKENS");
+    const int requested_split_tokens = split_env != nullptr ? atoi(split_env) :
+        GGML_CUDA_FATTN_KVARN_TILED_SPLIT_TOKENS;
+    const int tiled_split_tokens = requested_split_tokens >= GGML_CUDA_FATTN_KVARN_DIM &&
+        requested_split_tokens <= 65536 ? requested_split_tokens :
+        GGML_CUDA_FATTN_KVARN_TILED_SPLIT_TOKENS;
+    if (tiled) {
+        n_splits = std::max(1, std::min(GGML_CUDA_FATTN_KVARN_TILED_MAX_SPLITS,
+                    (plan.n_kv + tiled_split_tokens - 1)/tiled_split_tokens));
+        sparse = mask != nullptr && sparse_requested && q->ne[1] <= 4 &&
+            n_kv_max > 0 && n_kv_max < plan.n_kv/4 &&
+            mask->ne[0] == plan.n_kv && mask->ne[1] >= q->ne[1] &&
+            mask->ne[2] == 1 && mask->ne[3] == q->ne[3] &&
+            (tiled_gqa == 1 || tiled_gqa == 2 || tiled_gqa == 4 || tiled_gqa == 8 ||
+             tiled_gqa == 16 || tiled_gqa == 32);
+        if (sparse) {
+            n_index_capacity = std::min(plan.n_kv, n_kv_max);
+            n_splits = std::max(1, std::min(GGML_CUDA_FATTN_KVARN_TILED_MAX_SPLITS,
+                        n_index_capacity/GGML_CUDA_FATTN_KVARN_DIM));
+        }
+    }
+    const size_t n_index_rows = sparse ? (size_t) q->ne[1] * mask->ne[3] : 1;
+    ggml_cuda_pool_alloc<int32_t> token_indices(pool, n_index_rows*n_index_capacity);
+    ggml_cuda_pool_alloc<int32_t> token_counts(pool, n_index_rows);
+    if (sparse) {
+        ggml_cuda_flash_attn_ext_compact_mask_active(
+            mask, token_indices.get(), token_counts.get(), nullptr,
+            (int32_t) q->ne[1], 1, n_index_capacity, stream);
+    }
+#endif
+#if defined(GGML_USE_HIP)
+    bool stats = false;
+    int stats_n_kv_max = 0;
+    int stats_visible_max = 0;
+    int64_t stats_visible_total = 0;
+    int64_t stats_visible_rows = 0;
+    hipEvent_t stats_start = nullptr;
+    hipEvent_t stats_stop = nullptr;
+    const char * stats_env = getenv("GGML_KVARN_HIP_TILED_STATS");
+    const bool stats_requested = stats_env != nullptr && atoi(stats_env) != 0;
+    if (tiled && stats_requested) {
+        stats_n_kv_max = ggml_get_op_params_i32(dst, 4);
+        if (ctx.any_cuda_graph_enabled()) {
+            fprintf(stderr, "[KVARN_HIP_TILED_STATS] disabled: CUDA graphs are enabled; set GGML_CUDA_DISABLE_GRAPHS=1\n");
+        } else {
+            stats = true;
+            if (mask != nullptr && plan.n_kv > 0) {
+                const int cap = stats_n_kv_max > 0 ? std::min(plan.n_kv, stats_n_kv_max) : plan.n_kv;
+                const size_t n_stats_rows = (size_t) q->ne[1] * mask->ne[3];
+                const int32_t * visible_counts = token_counts.get();
+                ggml_cuda_pool_alloc<int32_t> debug_indices(pool, sparse ? 1 : n_stats_rows * cap);
+                ggml_cuda_pool_alloc<int32_t> debug_counts(pool, sparse ? 1 : n_stats_rows);
+                if (!sparse) {
+                    ggml_cuda_flash_attn_ext_compact_mask_active(
+                        mask, debug_indices.get(), debug_counts.get(), nullptr,
+                        (int32_t) q->ne[1], 1, cap, stream);
+                    visible_counts = debug_counts.get();
+                }
+                std::vector<int32_t> host_counts(n_stats_rows);
+                CUDA_CHECK(cudaMemcpyAsync(host_counts.data(), visible_counts,
+                    n_stats_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                for (const int count : host_counts) {
+                    stats_visible_total += count;
+                    stats_visible_max = std::max(stats_visible_max, count);
+                }
+                stats_visible_rows = (int64_t) n_stats_rows;
+            }
+            CUDA_CHECK(hipEventCreate(&stats_start));
+            CUDA_CHECK(hipEventCreate(&stats_stop));
+            CUDA_CHECK(hipEventRecord(stats_start, stream));
+        }
+    }
+#endif
     const size_t n_rows = (size_t) q->ne[1] * q->ne[2] * q->ne[3];
     const size_t partial_elements = n_splits > 1 ? n_rows * n_splits * D : 1;
     const size_t partial_meta_elements = n_splits > 1 ? n_rows * n_splits : 1;
@@ -939,6 +1316,59 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
             CUDA_CHECK(cudaGetLastError());
         }
     }
+#if defined(GGML_USE_HIP)
+    if constexpr (D != 64) {
+        if (tiled) {
+            const int gqa = (int) (q->ne[2] / plan.n_kv_heads);
+            int heads = 1;
+            while (heads < gqa*(int) q->ne[1] && heads < GGML_CUDA_FATTN_KVARN_TILED_MAX_HEADS) {
+                heads *= 2;
+            }
+            while (heads % gqa != 0) {
+                heads += 1;
+            }
+            if (sparse) {
+                heads = gqa;
+            }
+            const int queries = heads / gqa;
+            const dim3 tiled_blocks(
+                (uint32_t) (((q->ne[1] + queries - 1) / queries) * n_splits),
+                (uint32_t) plan.n_kv_heads,
+                (uint32_t) q->ne[3]);
+#define GGML_CUDA_FATTN_KVARN_TILED_LAUNCH(HEADS) \
+            ggml_cuda_fattn_kvarn_tiled_kernel<D, HEADS> \
+                <<<tiled_blocks, GGML_CUDA_FATTN_KVARN_DIM, 0, stream>>>( \
+                    (const char *) q->data, k_desc.get(), v_desc.get(), \
+                    mask ? (const char *) mask->data : nullptr, \
+                    sparse ? token_indices.get() : nullptr, \
+                    sparse ? token_counts.get() : nullptr, \
+                    sparse ? n_index_capacity : 0, \
+                    sinks ? (const float *) sinks->data : nullptr, \
+                    n_splits > 1 ? partial_meta.get() : \
+                        (body_meta ? (float2 *) body_meta->data : nullptr), \
+                    n_splits > 1 ? (char *) partial.get() : (char *) dst->data, \
+                    scale, max_bias, logit_softcap, \
+                    q->nb[1], q->nb[2], q->nb[3], \
+                    mask ? mask->nb[0] : 0, mask ? mask->nb[1] : 0, \
+                    mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0, \
+                    mask ? mask->ne[2] : 1, mask ? mask->ne[3] : 1, \
+                    dst->nb[1], dst->nb[2], dst->nb[3], \
+                    plan.n_kv, (int) q->ne[1], (int) q->ne[2], \
+                    plan.n_kv_heads, n_splits)
+            switch (heads) {
+                case  1: GGML_CUDA_FATTN_KVARN_TILED_LAUNCH( 1); launched_gqa = true; break;
+                case  2: GGML_CUDA_FATTN_KVARN_TILED_LAUNCH( 2); launched_gqa = true; break;
+                case  4: GGML_CUDA_FATTN_KVARN_TILED_LAUNCH( 4); launched_gqa = true; break;
+                case  8: GGML_CUDA_FATTN_KVARN_TILED_LAUNCH( 8); launched_gqa = true; break;
+                case 16: GGML_CUDA_FATTN_KVARN_TILED_LAUNCH(16); launched_gqa = true; break;
+                case 32: GGML_CUDA_FATTN_KVARN_TILED_LAUNCH(32); launched_gqa = true; break;
+                default: GGML_ABORT("unsupported KVarN tiled head count %d", heads);
+            }
+#undef GGML_CUDA_FATTN_KVARN_TILED_LAUNCH
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+#endif
     if (!launched_gqa) {
         ggml_cuda_fattn_kvarn_portable_kernel<D>
             <<<blocks, THREADS, 0, stream>>>(
@@ -993,6 +1423,21 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
                 n_splits, (int) q->ne[1], (int) q->ne[2]);
         CUDA_CHECK(cudaGetLastError());
     }
+#if defined(GGML_USE_HIP)
+    if (stats) {
+        float elapsed_ms = 0.0f;
+        CUDA_CHECK(hipEventRecord(stats_stop, stream));
+        CUDA_CHECK(hipEventSynchronize(stats_stop));
+        CUDA_CHECK(hipEventElapsedTime(&elapsed_ms, stats_start, stats_stop));
+        fprintf(stderr, "[KVARN_HIP_TILED_STATS] n_kv=%d queries=%lld streams=%lld splits=%d limit_present=%d limit=%d visible_max=%d visible_mean=%.1f visible_share=%.4f attention_ms=%.3f\n",
+            plan.n_kv, (long long) q->ne[1], (long long) q->ne[3], n_splits,
+            stats_n_kv_max > 0, stats_n_kv_max, stats_visible_max,
+            stats_visible_rows > 0 ? (double) stats_visible_total / stats_visible_rows : 0.0,
+            plan.n_kv > 0 ? (double) stats_visible_max / plan.n_kv : 0.0, elapsed_ms);
+        CUDA_CHECK(hipEventDestroy(stats_start));
+        CUDA_CHECK(hipEventDestroy(stats_stop));
+    }
+#endif
 }
 
 static bool ggml_cuda_flash_attn_ext_kvarn_portable(

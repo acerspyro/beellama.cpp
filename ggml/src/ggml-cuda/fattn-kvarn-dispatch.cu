@@ -94,6 +94,15 @@ ggml_cuda_fattn_kvarn_capabilities ggml_cuda_fattn_kvarn_device_capabilities(int
         // fail-closed until each backend has independent runtime qualification.
         capabilities.supported_head_dims &= ~GGML_CUDA_FATTN_KVARN_HEAD_DIM_64;
     }
+#if defined(GGML_USE_HIP)
+    if (!capabilities.specialized_routes && capabilities.portable_native) {
+        // Without WMMA/MFMA (RDNA1, RDNA2, GCN) the only native route reads one record per query head and
+        // KV token. Wider query batches unpack the cache to F16 once and use the ordinary attention kernels.
+        const char * max_query = getenv("GGML_KVARN_HIP_PORTABLE_MAX_Q");
+        capabilities.rotated_query_max_portable = max_query != nullptr ?
+            (uint32_t) std::max(1, atoi(max_query)) : GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q;
+    }
+#endif
     return capabilities;
 }
 
