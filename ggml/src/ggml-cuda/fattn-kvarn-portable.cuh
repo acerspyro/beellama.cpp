@@ -178,7 +178,8 @@ static __global__ void ggml_cuda_fattn_kvarn_tiled_kernel(
         int n_query,
         int n_query_heads,
         int n_kv_heads,
-        int n_splits) {
+        int n_splits,
+        int unpack_mode) {
     constexpr int GROUP = GGML_CUDA_FATTN_KVARN_DIM;
     constexpr int SLICES = D/GROUP;
     const int gqa = n_query_heads/n_kv_heads;
@@ -292,9 +293,33 @@ static __global__ void ggml_cuda_fattn_kvarn_tiled_kernel(
                 scale_axis = (const half *) (record + GROUP*GROUP*k_desc.bits/8);
                 token_scale = __half2float(scale_axis[2*GROUP + tid]);
             }
+            // K rows are GROUP*bits/32 whole words apart, so one token has the same word offset and shift in every row.
+            const bool k_words_used = (unpack_mode & 1) != 0 && present && k_ref.valid && !k_ref.stage;
+            const uint32_t * k_words = nullptr;
+            int k_shift = 0;
+            const int k_stride = GROUP/32*k_desc.bits;
+            const uint32_t k_mask = (1u << k_desc.bits) - 1u;
+            if (k_words_used) {
+                record = k_desc.records + ((int64_t) k_ref.record_group*k_desc.n_record_heads + k_desc.head_base + slice)*
+                    k_desc.record_bytes;
+                scale_axis = (const half *) (record + GROUP*GROUP*k_desc.bits/8);
+                token_scale = __half2float(scale_axis[2*GROUP + k_ref.pos]);
+                const int bit_offset = k_ref.pos*k_desc.bits;
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(record) + (bit_offset >> 3);
+                k_shift = (int) ((addr & 3u) << 3) + (bit_offset & 7);
+                k_words = reinterpret_cast<const uint32_t *>(addr & ~uintptr_t(3));
+            }
             for (int dim = 0; dim < GROUP; ++dim) {
                 float value = 0.0f;
-                if (k_plain) {
+                if (k_words_used) {
+                    const uint32_t * words = k_words + dim*k_stride;
+                    uint32_t packed = words[0] >> k_shift;
+                    if (k_shift + k_desc.bits > 32) {
+                        packed |= words[1] << (32 - k_shift);
+                    }
+                    value = (float(packed & k_mask)*__half2float(scale_axis[dim]) +
+                            __half2float(scale_axis[GROUP + dim]))*token_scale;
+                } else if (k_plain) {
                     value = (float(ggml_cuda_fattn_kvarn_unpack_record(record, dim*GROUP + tid, k_desc.bits))*
                             __half2float(scale_axis[dim]) + __half2float(scale_axis[GROUP + dim]))*token_scale;
                 } else if (present) {
@@ -359,6 +384,7 @@ static __global__ void ggml_cuda_fattn_kvarn_tiled_kernel(
                 dim_scale = __half2float(scale_axis[2*GROUP + tid]);
             }
             float sum[HEADS] = {};
+            int run_group = -1;
             for (int row = 0; row < GROUP && chunk + row < end; ++row) {
                 const int slot = chunk + row;
                 const int token = token_indices != nullptr ? query_indices[slot] : slot;
@@ -369,7 +395,20 @@ static __global__ void ggml_cuda_fattn_kvarn_tiled_kernel(
                 } else {
                     const auto ref = token_indices != nullptr ? v_refs[row] :
                         ggml_cuda_fattn_kvarn_portable_resolve(v_desc, token);
-                    value = ggml_cuda_fattn_kvarn_portable_load_resolved(v_desc, ref, slice, tid);
+                    if ((unpack_mode & 2) != 0 && ref.valid && !ref.stage) {
+                        // selected rows come in blocks, so neighbours usually share a record and its scales
+                        if (ref.record_group != run_group) {
+                            run_group = ref.record_group;
+                            record = v_desc.records + ((int64_t) run_group*v_desc.n_record_heads + v_desc.head_base + slice)*
+                                v_desc.record_bytes;
+                            scale_axis = (const half *) (record + GROUP*GROUP*v_desc.bits/8);
+                            dim_scale = __half2float(scale_axis[2*GROUP + tid]);
+                        }
+                        value = (float(ggml_cuda_fattn_kvarn_unpack_record(record, ref.pos*GROUP + tid, v_desc.bits))*
+                                __half2float(scale_axis[ref.pos]) + __half2float(scale_axis[GROUP + ref.pos]))*dim_scale;
+                    } else {
+                        value = ggml_cuda_fattn_kvarn_portable_load_resolved(v_desc, ref, slice, tid);
+                    }
                 }
 #pragma unroll
                 for (int h = 0; h < HEADS; ++h) {
@@ -1184,6 +1223,8 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
         tiled_gqa == 8 || tiled_gqa == 16 || tiled_gqa == 32;
     tiled = D != 64 && !tail_attached && !ggml_cuda_fattn_kvarn_v_original_domain(dst) &&
         tiled_gqa_supported && (tiled_env == nullptr || atoi(tiled_env) != 0);
+    const char * unpack_env = getenv("GGML_KVARN_HIP_UNPACK");
+    const int unpack_mode = unpack_env != nullptr ? atoi(unpack_env) : 3;
     bool sparse = false;
     int n_index_capacity = 1;
     const int n_kv_max = ggml_get_op_params_i32(dst, 4);
@@ -1356,7 +1397,7 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
                     mask ? mask->ne[2] : 1, mask ? mask->ne[3] : 1, \
                     dst->nb[1], dst->nb[2], dst->nb[3], \
                     plan.n_kv, (int) q->ne[1], (int) q->ne[2], \
-                    plan.n_kv_heads, n_splits)
+                    plan.n_kv_heads, n_splits, unpack_mode)
             switch (heads) {
                 case  1: GGML_CUDA_FATTN_KVARN_TILED_LAUNCH( 1); launched_gqa = true; break;
                 case  2: GGML_CUDA_FATTN_KVARN_TILED_LAUNCH( 2); launched_gqa = true; break;
