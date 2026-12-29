@@ -376,6 +376,9 @@ struct llama_memory_hybrid_idx::kpool_layout {
 
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
+
+        // Leading pools whose pooled key sits in cell i*kpool + kpool - 1.
+        size_t n_in_order = 0;
     };
 
     std::array<seq, LLAMA_MAX_SEQ> seqs;
@@ -393,6 +396,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    bool     in_order    = false; // see get_kpool_in_order()
 };
 
 namespace {
@@ -478,6 +482,8 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
         }
 
+        const size_t n_pool_kept = sq.pools.size();
+
         // Pools start at the first valid token
         size_t j = sq.j_next;
         if (hparams_idx.indexer_kpool_by_order) {
@@ -508,6 +514,12 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             }
         }
         sq.j_next = j;
+
+        sq.n_in_order = std::min(sq.n_in_order, n_pool_kept);
+        while (sq.n_in_order < sq.pools.size() &&
+                sq.cells[sq.pools[sq.n_in_order] + kpool - 1].second == (sq.n_in_order + 1)*kpool - 1) {
+            ++sq.n_in_order;
+        }
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
     }
@@ -659,6 +671,11 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::view_pooled(int64_t kpool, int64_t n_pool) const {
+    GGML_ASSERT(kpool*n_pool <= pooled->ne[1]);
+    return ggml_view_3d(ctx, pooled, pooled->ne[0], 1, n_pool, pooled->nb[1], kpool*pooled->nb[1], (kpool - 1)*pooled->nb[1]);
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
@@ -746,6 +763,15 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
     }
 
+    // the padded pools are read too, so their rows must exist
+    // large batches read the keys once per group of tokens, which is slower from spread out rows than from a compact copy
+    st.in_order = false;
+    if (ubatch.n_seqs_unq == 1 && ubatch.n_tokens <= 4) {
+        const auto & sq = lay.seqs[ubatch.seq_id_unq[0]];
+        st.in_order = sq.strm == 0 && sq.n_in_order == sq.pools.size() &&
+            (uint64_t) kpool_pad(st.n_pool_ub)*kpool <= (uint64_t) kv_size;
+    }
+
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
     const bool by_order = mem->get_kpool_by_order();
     const auto *   sinfo = by_order ? &sinfos_kpool[i_cur] : nullptr;
@@ -795,6 +821,14 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
+}
+
+bool llama_memory_hybrid_idx_context::get_kpool_in_order() const {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_KPOOL_IN_PLACE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled && kpool_cur().in_order;
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
