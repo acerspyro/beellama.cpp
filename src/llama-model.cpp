@@ -3968,8 +3968,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
-                    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
-                        GGML_ASSERT(hparams.is_swa_any());
+                    // A context uses a sliding-window cache only when one of ITS layers is windowed: the MTP
+                    // draft's nextn layers may be windowed while the trunk keeps its unified cache.
+                    bool swa_in_filter = false;
+                    for (uint32_t il = 0; il < hparams.n_layer_all && !swa_in_filter; ++il) {
+                        swa_in_filter = hparams.is_swa(il) && (!filter || filter(il));
+                    }
+
+                    if (swa_in_filter) {
 
                         if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
                             llama_memory_t mem_other = llama_get_memory(cparams.ctx_other);
@@ -4037,7 +4043,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     params.kv_tail_native_exact_swa);
                         }
                     } else {
-                        GGML_ASSERT(!hparams.is_swa_any());
+                        GGML_ASSERT(!swa_in_filter);
 
                         if (params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) {
                             if (params.kv_tail_native_exact) {
@@ -4138,6 +4144,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.draft_kv_window             =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

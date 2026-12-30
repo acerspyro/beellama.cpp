@@ -689,6 +689,9 @@ struct common_params {
     std::string kv_tail_tokens = "0";
     ggml_type   kv_tail_type   = GGML_TYPE_COUNT;
 
+    // Sliding-window size for the MTP draft's attention; 0 keeps the draft's full attention.
+    uint32_t draft_kv_window = 0;
+
     // KVarN is selected by its pseudo cache-type names in the argument parser.
     // The backing ggml types remain the matching standard q formats for layers
     // that are not eligible for structured KVarN storage.

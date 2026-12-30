@@ -2753,6 +2753,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_TAIL_TOKENS"));
     add_opt(common_arg(
+        {"--draft-kv-window"}, "N",
+        "sliding-window size in tokens for the MTP draft's attention; the draft then reads at most N cache "
+        "cells per query instead of the whole context (default: 0, full attention)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.draft_kv_window = value;
+        }
+    ).set_env("LLAMA_ARG_DRAFT_KV_WINDOW"));
+    add_opt(common_arg(
         {"--kv-tail-type"}, "TYPE",
         "exact KV-cache tail type: f16 or bf16\n"
         "(default: bf16 for standard caches, f16 for KVarN)",

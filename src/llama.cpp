@@ -365,6 +365,28 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         } catch(const std::exception & e) {
             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
         }
+
+        // Window the MTP draft's attention: the nextn layers become sliding-window layers, so the draft
+        // context (whose memory filter holds only those layers) gets a cache sized to the window while the
+        // trunk keeps its unified cache, because the target's filter excludes these layers.
+        if (params.draft_kv_window > 0) {
+            auto & hparams = model->hparams;
+            if (hparams.n_layer_nextn > 0 && hparams.n_layer() > 0 && hparams.router_layer < 0) {
+                if (hparams.swa_type == LLAMA_SWA_TYPE_NONE && !hparams.is_swa_any()) {
+                    hparams.n_swa    = params.draft_kv_window;
+                    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                    for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+                        hparams.is_swa_impl[il] = 1;
+                    }
+                    LLAMA_LOG_INFO("%s: draft KV window: nextn layers %u..%u attend through a %u-token sliding window\n",
+                            __func__, hparams.n_layer(), hparams.n_layer_all - 1, hparams.n_swa);
+                } else {
+                    LLAMA_LOG_WARN("%s: --draft-kv-window ignored: the model already defines sliding-window attention\n", __func__);
+                }
+            } else {
+                LLAMA_LOG_WARN("%s: --draft-kv-window ignored: the model has no separate nextn layers\n", __func__);
+            }
+        }
         if (model->arch == LLM_ARCH_CLIP) {
             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
         }
