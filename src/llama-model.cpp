@@ -3827,7 +3827,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
-                    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                    // A context uses a sliding-window attention cache only when one of ITS attention layers is
+                    // windowed: the MTP draft's nextn layers may be windowed while the trunk keeps its unified cache.
+                    bool swa_in_attn = false;
+                    for (uint32_t il = 0; il < hparams.n_layer_all && !swa_in_attn; ++il) {
+                        swa_in_attn = hparams.is_swa(il) && (!filter_attn || filter_attn(il));
+                    }
+
+                    if (swa_in_attn) {
+                        // The hybrid wrapper requires a plain KV context for its attention sub-cache, so a
+                        // windowed MTP draft keeps an F16 window instead of a KVarN one.
+                        llama_kvarn_params kvarn_attn = params.kvarn;
+                        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                            kvarn_attn.type = LLAMA_KVARN_TYPE_DISABLED;
+                        }
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
                             /* model             */ *this,
@@ -3848,7 +3861,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* kvarn             */ params.kvarn,
+                            /* kvarn             */ kvarn_attn,
                             /* tail_tokens       */ params.kv_tail_tokens,
                             /* tail_tokens_swa   */ params.kv_tail_tokens_swa,
                             /* tail_type         */ params.kv_tail_type,
@@ -3976,6 +3989,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
 
                     if (swa_in_filter) {
+                        llama_kvarn_params kvarn_attn = params.kvarn;
+                        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                            kvarn_attn.type = LLAMA_KVARN_TYPE_DISABLED;
+                        }
 
                         if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
                             llama_memory_t mem_other = llama_get_memory(cparams.ctx_other);
@@ -4007,7 +4024,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     filter,
                                     reuse,
                                     share,
-                                    params.kvarn,
+                                    kvarn_attn,
                                     params.kv_tail_tokens,
                                     params.kv_tail_tokens_swa,
                                     params.kv_tail_type,
@@ -4033,7 +4050,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     filter,
                                     reuse,
                                     share,
-                                    params.kvarn,
+                                    kvarn_attn,
                                     params.kv_tail_tokens,
                                     params.kv_tail_tokens_swa,
                                     params.kv_tail_type,
