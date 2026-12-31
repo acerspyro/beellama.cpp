@@ -4195,7 +4195,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
 
     {
-        GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
+        // Windowed layers must go through the ISWA path; a unified context is still valid when the model's
+        // windowed layers belong to another context (a windowed MTP draft while the trunk stays unified).
+        GGML_ASSERT(!hparams.is_swa_any() || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP);
 
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
@@ -4634,7 +4636,9 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
     auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
 
     {
-        GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
+        // Windowed layers must go through the ISWA path; a unified context is still valid when the model's
+        // windowed layers belong to another context (a windowed MTP draft while the trunk stays unified).
+        GGML_ASSERT(!hparams.is_swa_any() || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP);
 
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
 
@@ -5332,7 +5336,9 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
     const auto * mctx_idx  = mctx_cur->get_idx();
 
     {
-        GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
+        // Windowed layers must go through the ISWA path; a unified context is still valid when the model's
+        // windowed layers belong to another context (a windowed MTP draft while the trunk stays unified).
+        GGML_ASSERT(!hparams.is_swa_any() || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP);
 
         inp->self_k_idxs = mctx_base->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_base->build_input_v_idxs(ctx0, ubatch);
